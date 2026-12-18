@@ -1,5 +1,7 @@
 package compact
 
+// RootFile represents ArcGIS tile service metadata in root.json.
+// ResourceInfo.CacheInfo.StorageInfo.PacketSize is measured in tiles.
 type RootFile struct {
 	CurrentVersion     float64       `json:"currentVersion"`
 	Name               string        `json:"name"`
@@ -12,8 +14,8 @@ type RootFile struct {
 	ExportTilesAllowed bool          `json:"exportTilesAllowed"`
 	InitialExtent      InitialExtent `json:"initialExtent"`
 	FullExtent         FullExtent    `json:"fullExtent"`
-	MinScale           int           `json:"minScale"`
-	MaxScale           int           `json:"maxScale"`
+	MinScale           float64       `json:"minScale"`
+	MaxScale           float64       `json:"maxScale"`
 	TileInfo           TileInfo      `json:"tileInfo"`
 	Maxzoom            int           `json:"maxzoom"`
 	MinLOD             int           `json:"minLOD"`
@@ -22,24 +24,26 @@ type RootFile struct {
 }
 
 type InitialExtent struct {
-	Xmin             int             `json:"xmin"`
-	Ymin             int             `json:"ymin"`
-	Xmax             int             `json:"xmax"`
-	Ymax             int             `json:"ymax"`
+	Xmin             float64         `json:"xmin"`
+	Ymin             float64         `json:"ymin"`
+	Xmax             float64         `json:"xmax"`
+	Ymax             float64         `json:"ymax"`
 	SpatialReference InitialExtentSR `json:"spatialReference"`
 }
+
 type InitialExtentSR struct {
 	Wkid       int `json:"wkid"`
 	LatestWkid int `json:"latestWkid"`
 }
 
 type FullExtent struct {
-	Xmin             int          `json:"xmin"`
-	Ymin             int          `json:"ymin"`
-	Xmax             int          `json:"xmax"`
-	Ymax             int          `json:"ymax"`
+	Xmin             float64      `json:"xmin"`
+	Ymin             float64      `json:"ymin"`
+	Xmax             float64      `json:"xmax"`
+	Ymax             float64      `json:"ymax"`
 	SpatialReference FullExtentSR `json:"spatialReference"`
 }
+
 type FullExtentSR struct {
 	Wkid       int `json:"wkid"`
 	LatestWkid int `json:"latestWkid"`
@@ -55,19 +59,22 @@ type TileInfo struct {
 	Lods             []TileInfoLods `json:"lods"`
 }
 
+// TileInfoOrigin is the upper-left origin in map coordinates.
 type TileInfoOrigin struct {
-	X int `json:"x"`
-	Y int `json:"y"`
+	X float64 `json:"x"`
+	Y float64 `json:"y"`
 }
+
 type TileInfoSR struct {
 	Wkid       int `json:"wkid"`
 	LatestWkid int `json:"latestWkid"`
 }
 
+// TileInfoLods describes one level of detail in the tile grid.
 type TileInfoLods struct {
 	Level      int     `json:"level"`
 	Resolution float64 `json:"resolution"`
-	Scale      int     `json:"scale"`
+	Scale      float64 `json:"scale"`
 }
 
 type ResourceInfo struct {
@@ -79,6 +86,7 @@ type ResourceInfo struct {
 type CacheInfo struct {
 	StorageInfo StorageInfo `json:"storageInfo"`
 }
+
 type StorageInfo struct {
 	PacketSize    int    `json:"packetSize"`
 	StorageFormat string `json:"storageFormat"`
