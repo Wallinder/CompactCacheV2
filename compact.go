@@ -1,128 +1,166 @@
-//https://github.com/Esri/raster-tiles-compactcache
-
+// Package compact reads raw tiles from Esri Compact Cache V2 bundles.
 package compact
 
 import (
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"os"
-	"sync"
-	"unsafe"
+	"path/filepath"
 )
 
+// DefaultPacketSize is the number of tile rows and columns in a standard bundle.
+const DefaultPacketSize = 128
+
+const (
+	headerSize = 64
+	recordSize = 8
+	offsetBits = 40
+	// Keep the standard index in memory. For larger, nonstandard packets,
+	// fetch individual records instead of allocating an arbitrary index.
+	maxCachedIndex = DefaultPacketSize * DefaultPacketSize * recordSize
+)
+
+var (
+	// ErrEmpty indicates a valid index entry with no tile.
+	ErrEmpty = errors.New("EmptyTile")
+	// ErrInvalidQuery indicates invalid coordinates or packet size.
+	ErrInvalidQuery = errors.New("invalid tile query")
+	// ErrInvalidBundle indicates inconsistent metadata or an invalid offset.
+	ErrInvalidBundle = errors.New("invalid Compact Cache V2 bundle")
+)
+
+// TileQuery identifies a tile by level (Z), row (Y) and column (X).
+// Row and column numbers start at the top left of the level.
 type TileQuery struct {
 	Z, Y, X int
 }
 
-func (tq *TileQuery) bundleFilePath(size int) string {
-	var buf [22]byte
-
-	baseRow := (tq.Y / size) * size
-	baseCol := (tq.X / size) * size
-
-	const hex = "0123456789abcdef"
-
-	buf[0] = '/'
-	buf[1] = 'L'
-	buf[2] = '0' + byte(tq.Z/10)
-	buf[3] = '0' + byte(tq.Z%10)
-
-	buf[4] = '/'
-	buf[5] = 'R'
-	buf[6] = hex[(baseRow>>12)&0xF]
-	buf[7] = hex[(baseRow>>8)&0xF]
-	buf[8] = hex[(baseRow>>4)&0xF]
-	buf[9] = hex[baseRow&0xF]
-
-	buf[10] = 'C'
-	buf[11] = hex[(baseCol>>12)&0xF]
-	buf[12] = hex[(baseCol>>8)&0xF]
-	buf[13] = hex[(baseCol>>4)&0xF]
-	buf[14] = hex[baseCol&0xF]
-
-	copy(buf[15:], ".bundle")
-
-	return string(buf[:])
-}
-
-func (tq *TileQuery) getTileData(file *os.File, tileOffset uint32, tileSize uint32) ([]byte, error) {
-	buffer := make([]byte, tileSize)
-
-	_, err := file.ReadAt(buffer, int64(tileOffset))
-	if err != nil && err != io.EOF {
-		return nil, err
-	}
-
-	return buffer, nil
-}
-
-type tileRecord struct {
-	Offset, Size uint32
-}
-
-func (tq *TileQuery) getTileRecord(file *os.File, size int) (uint32, uint32, error) {
-	tileIndexOffset := int64(64 + 8*(size*(tq.Y%size)+(tq.X%size)))
-
-	var record tileRecord
-	buffer := (*[8]byte)(unsafe.Pointer(&record))[:]
-
-	_, err := file.ReadAt(buffer[:], tileIndexOffset)
-	if err != nil && err != io.EOF {
-		return 0, 0, err
-	}
-
-	return record.Offset, record.Size >> 8, nil
-}
-
-var (
-	bundleCache   = make(map[string]*os.File)
-	bundleCacheMu sync.RWMutex
-)
-
-func openBundleFile(path string) (*os.File, error) {
-	bundleCacheMu.RLock()
-
-	cachedFile, ok := bundleCache[path]
-	bundleCacheMu.RUnlock()
-	if ok {
-		return cachedFile, nil
-	}
-
-	bundleCacheMu.Lock()
-	defer bundleCacheMu.Unlock()
-
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	bundleCache[path] = file
-
-	return file, nil
-}
-
-var ErrEmpty = errors.New("EmptyTile")
-
+// GetCompactCache returns the tile bytes as stored, without decoding them.
+// size is the packet width in tiles, normally DefaultPacketSize. tileDir is
+// the parent of the L00, L01, ... directories. See CloseBundles for cleanup.
 func (tq *TileQuery) GetCompactCache(size int, tileDir string) ([]byte, error) {
-	bundleFile := tq.bundleFilePath(size)
+	// The index length is a uint32 in the header. Check before multiplying.
+	if tq == nil || tq.Z < 0 || tq.Y < 0 || tq.X < 0 || size <= 0 ||
+		uint64(size) > math.MaxUint32/recordSize/uint64(size) {
+		return nil, ErrInvalidQuery
+	}
+	if !filepath.IsAbs(tileDir) {
+		var err error
+		tileDir, err = filepath.Abs(tileDir)
+		if err != nil {
+			return nil, err
+		}
+	}
+	key := bundleKey{dir: tileDir, level: tq.Z, row: tq.Y / size * size, col: tq.X / size * size}
+	return bundles.read(key, *tq, size)
+}
 
-	file, err := openBundleFile(tileDir + bundleFile)
+// Format paths only on cache misses.
+type bundleKey struct {
+	dir             string
+	level, row, col int
+}
+
+func (key bundleKey) path() string {
+	// Four hex digits is a minimum width. Large levels need more.
+	return filepath.Join(key.dir, fmt.Sprintf("L%02d/R%04xC%04x.bundle", key.level, key.row, key.col))
+}
+
+type bundle struct {
+	file      *os.File
+	length    int64
+	indexSize int64
+	index     []byte
+}
+
+func openBundle(path string) (*bundle, error) {
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-
-	tileOffset, tileSize, err := tq.getTileRecord(file, size)
-	if err != nil {
-		return nil, err
+	b := &bundle{file: f}
+	if err := b.loadIndex(); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	return b, nil
+}
 
-	if tileSize == 0 {
+func (b *bundle) loadIndex() error {
+	info, err := b.file.Stat()
+	if err != nil {
+		return err
+	}
+	b.length = info.Size()
+	var header [headerSize]byte
+	if err := readAt(b.file, header[:], 0); err != nil {
+		return err
+	}
+	le := binary.LittleEndian
+	records := int64(le.Uint32(header[4:]))
+	b.indexSize = int64(le.Uint32(header[60:]))
+	if le.Uint32(header[:]) != 3 || le.Uint32(header[12:]) != offsetBits/8 ||
+		records == 0 || b.indexSize != records*recordSize {
+		return fmt.Errorf("%w: inconsistent header", ErrInvalidBundle)
+	}
+	if headerSize+b.indexSize > b.length {
+		return io.ErrUnexpectedEOF
+	}
+	if b.indexSize <= maxCachedIndex {
+		b.index = make([]byte, b.indexSize)
+		return readAt(b.file, b.index, headerSize)
+	}
+	return nil
+}
+
+func (b *bundle) read(q TileQuery, size int) ([]byte, error) {
+	if b.indexSize != int64(size)*int64(size)*recordSize {
+		return nil, fmt.Errorf("%w: packet size %d does not match bundle index", ErrInvalidQuery, size)
+	}
+	pos := int64((q.Y%size)*size+q.X%size) * recordSize
+	var record uint64
+	if b.index != nil {
+		record = binary.LittleEndian.Uint64(b.index[pos:])
+	} else {
+		var raw [recordSize]byte
+		if err := readAt(b.file, raw[:], headerSize+pos); err != nil {
+			return nil, err
+		}
+		record = binary.LittleEndian.Uint64(raw[:])
+	}
+	return readTile(b.file, b.length, headerSize+b.indexSize, record)
+}
+
+func readTile(r io.ReaderAt, length, indexEnd int64, record uint64) ([]byte, error) {
+	// Esri stores a 40-bit absolute byte offset followed by a 24-bit length.
+	offset := int64(record & ((1 << offsetBits) - 1))
+	size := int64(record >> offsetBits)
+	if size == 0 {
 		return nil, ErrEmpty
 	}
-
-	tileData, err := tq.getTileData(file, tileOffset, tileSize)
-	if err != nil {
+	if offset < indexEnd {
+		return nil, fmt.Errorf("%w: tile points into header or index", ErrInvalidBundle)
+	}
+	if offset+size > length {
+		return nil, io.ErrUnexpectedEOF
+	}
+	data := make([]byte, size)
+	if err := readAt(r, data, offset); err != nil {
 		return nil, err
 	}
+	return data, nil
+}
 
-	return tileData, nil
+func readAt(r io.ReaderAt, buf []byte, off int64) error {
+	n, err := r.ReadAt(buf, off)
+	if n == len(buf) {
+		return nil
+	}
+	if err == nil || errors.Is(err, io.EOF) {
+		return io.ErrUnexpectedEOF
+	}
+	return err
 }
